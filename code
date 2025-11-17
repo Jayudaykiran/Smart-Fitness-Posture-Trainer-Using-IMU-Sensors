@@ -1,0 +1,215 @@
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+import matplotlib.pyplot as plt
+
+%matplotlib inline
+
+class IMUPoseDataset(Dataset):
+    def __init__(self, data, labels):
+        self.data = torch.FloatTensor(data)
+        self.labels = torch.LongTensor(labels)
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, idx):
+        return self.data[idx], self.labels[idx]
+
+def generate_sample_data(num_samples=2000, timesteps=100, features=9):
+    """
+    Generate synthetic IMU data for posture classification.
+    Features: 9 (3 accel + 3 gyro + 3 mag).
+    Labels: 0 (Correct), 1 (Incorrect).
+    """
+    np.random.seed(42)
+    data = []
+    labels = []
+
+    for i in range(num_samples):
+        sin_pattern = np.sin(np.linspace(0, 2*np.pi, timesteps))[:, np.newaxis]
+        if i % 2 == 0:
+            base_pattern = sin_pattern * 0.5 + np.random.normal(0, 0.1, (timesteps, features))
+            label = 0
+        else:
+            base_pattern = sin_pattern * 1.0 + np.random.normal(0, 0.3, (timesteps, features))
+            label = 1
+
+        data.append(base_pattern)
+        labels.append(label)
+
+    return np.array(data), np.array(labels)
+
+def preprocess_data(data, labels):
+    """Normalize data and split into train/test sets."""
+    scaler = StandardScaler()
+    data_reshaped = data.reshape(-1, data.shape[-1])
+    data_scaled = scaler.fit_transform(data_reshaped)
+    data_scaled = data_scaled.reshape(data.shape)
+
+    X_train, X_test, y_train, y_test = train_test_split(data_scaled, labels, test_size=0.2, random_state=42)
+
+    return X_train, X_test, y_train, y_test
+
+class CNNLSTMModel(nn.Module):
+    """
+    Hybrid CNN-LSTM model for IMU sequence classification.
+    CNN extracts spatial features; LSTM models temporal dependencies.
+    """
+    def __init__(self, input_size=9, hidden_size=64, num_layers=2, num_classes=2):
+        super(CNNLSTMModel, self).__init__()
+
+        self.conv1 = nn.Conv1d(in_channels=input_size, out_channels=32, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv1d(in_channels=32, out_channels=64, kernel_size=3, padding=1)
+        self.pool = nn.MaxPool1d(kernel_size=2, stride=2)
+        self.dropout1 = nn.Dropout(0.3)
+
+        self.lstm = nn.LSTM(input_size=64, hidden_size=hidden_size, num_layers=num_layers,
+                            batch_first=True, dropout=0.3 if num_layers > 1 else 0)
+        self.dropout2 = nn.Dropout(0.3)
+
+        self.fc1 = nn.Linear(hidden_size, 128)
+        self.fc2 = nn.Linear(128, num_classes)
+        self.relu = nn.ReLU()
+
+    def forward(self, x):
+        # Input shape: (batch, timesteps, features)
+        x = x.transpose(1, 2)  # For Conv1D: (batch, features, timesteps)
+
+        # CNN feature extraction
+        x = self.relu(self.conv1(x))
+        x = self.pool(x)
+        x = self.relu(self.conv2(x))
+        x = self.pool(x)
+        x = self.dropout1(x)
+
+        x = x.transpose(1, 2)  # Back to (batch, reduced_timesteps, 64) for LSTM
+
+        # LSTM sequence modeling
+        lstm_out, (h_n, c_n) = self.lstm(x)
+        x = lstm_out[:, -1, :]  # Last timestep output
+        x = self.dropout2(x)
+
+        # Classification
+        x = self.relu(self.fc1(x))
+        x = self.fc2(x)
+
+        return x
+
+def train_model(model, train_loader, val_loader, num_epochs=20, lr=0.001):
+    """Train the model and plot loss/accuracy curves."""
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f'Using device: {device}')
+    model.to(device)
+
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.Adam(model.parameters(), lr=lr)
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.1)
+
+    train_losses = []
+    val_accuracies = []
+
+    for epoch in range(num_epochs):
+        model.train()
+        running_loss = 0.0
+        for inputs, labels in train_loader:
+            inputs, labels = inputs.to(device), labels.to(device)
+
+            optimizer.zero_grad()
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
+
+            running_loss += loss.item()
+
+        # Validation
+        model.eval()
+        correct = 0
+        total = 0
+        with torch.no_grad():
+            for inputs, labels in val_loader:
+                inputs, labels = inputs.to(device), labels.to(device)
+                outputs = model(inputs)
+                _, predicted = torch.max(outputs.data, 1)
+                total += labels.size(0)
+                correct += (predicted == labels).sum().item()
+
+        epoch_loss = running_loss / len(train_loader)
+        epoch_acc = 100 * correct / total
+        train_losses.append(epoch_loss)
+        val_accuracies.append(epoch_acc)
+
+        scheduler.step()
+        print(f'Epoch [{epoch+1}/{num_epochs}], Loss: {epoch_loss:.4f}, Val Acc: {epoch_acc:.2f}%')
+
+    # Plot curves
+    plt.figure(figsize=(10, 4))
+    plt.subplot(1, 2, 1)
+    plt.plot(train_losses)
+    plt.title('Training Loss')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+
+    plt.subplot(1, 2, 2)
+    plt.plot(val_accuracies)
+    plt.title('Validation Accuracy')
+    plt.xlabel('Epoch')
+    plt.ylabel('Accuracy (%)')
+    plt.show()
+
+    return model
+
+def real_time_inference(model, window_data, device):
+    """Run inference on a single IMU data window."""
+    model.eval()
+    with torch.no_grad():
+        input_tensor = torch.FloatTensor(window_data).unsqueeze(0).to(device)
+        output = model(input_tensor)
+        probabilities = torch.softmax(output, dim=1)
+        prediction = torch.argmax(output, dim=1).item()
+        confidence = probabilities[0][prediction].item()
+
+    posture = 'Correct' if prediction == 0 else 'Incorrect'
+    return posture, confidence
+
+# Main Execution
+data, labels = generate_sample_data()
+X_train, X_test, y_train, y_test = preprocess_data(data, labels)
+
+train_dataset = IMUPoseDataset(X_train, y_train)
+test_dataset = IMUPoseDataset(X_test, y_test)
+train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
+test_loader = DataLoader(test_dataset, batch_size=32, shuffle=False)
+
+model = CNNLSTMModel(input_size=9, hidden_size=64, num_layers=2, num_classes=2)
+trained_model = train_model(model, train_loader, test_loader, num_epochs=20)
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+trained_model.to(device)
+trained_model.eval()
+correct = 0
+total = 0
+with torch.no_grad():
+    for inputs, labels in test_loader:
+        inputs, labels = inputs.to(device), labels.to(device)
+        outputs = trained_model(inputs)
+        _, predicted = torch.max(outputs, 1)
+        total += labels.size(0)
+        correct += (predicted == labels).sum().item()
+
+print(f'Test Accuracy: {100 * correct / total:.2f}%')
+
+sample_window = np.random.normal(0, 0.5, (100, 9))
+posture, conf = real_time_inference(trained_model, sample_window, device)
+print(f'Predicted Posture: {posture} (Confidence: {conf:.4f})')
+
+torch.save(trained_model.state_dict(), 'cnn_lstm_pose_model.pth')
+from google.colab import files
+files.download('cnn_lstm_pose_model.pth')
+print("Model saved and downloaded as 'cnn_lstm_pose_model.pth'")
